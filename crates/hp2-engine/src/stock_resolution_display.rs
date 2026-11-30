@@ -11,10 +11,12 @@ pub(crate) struct PageSelection {
     class: *mut UClass,
     reflection_epoch: u64,
     object_revision: u64,
-    indices: Vec<i32>,
+    /// Ascending indices of every published object that `is_a` the selection's class.
+    pub(crate) indices: Vec<i32>,
 }
 
-unsafe fn pages(access: CoreAccess<'_>, class: *mut UClass) -> std::rc::Rc<PageSelection> {
+/// The objects of `class`, rescanned only when the object set or reflection changes.
+pub(crate) unsafe fn pages(access: CoreAccess<'_>, class: *mut UClass) -> std::rc::Rc<PageSelection> {
     let state = access.owner_context::<crate::core_owner::EngineState>();
     let reflection_epoch = access.reflection_epoch();
     let object_revision = access.object_revision();

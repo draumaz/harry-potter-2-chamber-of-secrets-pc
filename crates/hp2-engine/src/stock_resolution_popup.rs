@@ -47,7 +47,10 @@ pub(crate) unsafe fn install(access: CoreAccess<'_>, viewport: *mut UViewport) -
     let Some(base_class) = (unsafe { loaded(access, "UWindow.UWindowComboList")? }) else { return Ok(None); };
     if viewport.is_null() { return Ok(None); }
     let console = unsafe { (*viewport).console.cast::<UObject>() };
-    for i in 0..access.object_count() {
+    // Same ascending candidates as scanning 0..object_count() for `page_class`, cached
+    // until an object slot or reflected layout changes (this runs on every Draw).
+    let pages = unsafe { crate::stock_resolution_display::pages(access, page_class) };
+    for &i in &pages.indices {
         let page = access.object_at(i).cast::<UObject>();
         if page.is_null() || !unsafe { hp2_core::object_model::is_a(page.cast(), page_class.cast()) } { continue; }
         let root = unsafe { object_field(access, page, page_class, "Root")? };
