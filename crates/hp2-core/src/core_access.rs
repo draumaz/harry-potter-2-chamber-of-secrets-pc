@@ -266,6 +266,12 @@ struct CoreState {
     native_class_cache: RefCell<crate::fast_hash::FastMap<String, *mut UClass>>,
     /// Reflected property offsets by (class, name, kind); absent properties are cached too.
     property_slots: RefCell<crate::fast_hash::FastMap<usize, Vec<PropertySlotEntry>>>,
+    /// `find_object_text` results (misses included) by class filter and path text, kept only
+    /// for `Core.Field`-derived filters (classes, states, functions, structs, properties).
+    /// Such records are created by package serialization/linking and retired by `destroy`,
+    /// all of which clear this through `invalidate_reflection_caches`. A miss otherwise costs
+    /// a scan of every object (ANY_PACKAGE), and per-frame hooks look up absent classes.
+    reflection_lookups: RefCell<crate::fast_hash::FastMap<usize, crate::fast_hash::FastMap<Box<[u32]>, usize>>>,
     /// Invalidates consumer caches when reflected layouts are relinked or released.
     reflection_epoch: Cell<u64>,
     script_runtime: crate::script_runtime::ScriptRuntime,
@@ -512,6 +518,7 @@ impl CoreOwner {
                 loaded_native_modules: UnsafeCell::new(Default::default()),
                 native_class_cache: RefCell::new(Default::default()),
                 property_slots: RefCell::new(Default::default()),
+                reflection_lookups: RefCell::new(Default::default()),
                 reflection_epoch: Cell::new(0),
                 script_runtime: Default::default(),
                 value_names: Cell::new([None; 4]),
@@ -1427,12 +1434,19 @@ impl<'a> CoreAccess<'a> {
         self.state.reflection_epoch.get()
     }
 
+    /// `find_object_text` cache for `Core.Field`-derived class filters; cleared with the
+    /// other reflection caches.
+    pub(crate) fn reflection_lookups(self) -> &'a RefCell<crate::fast_hash::FastMap<usize, crate::fast_hash::FastMap<Box<[u32]>, usize>>> {
+        &self.state.reflection_lookups
+    }
+
     pub(crate) fn script_runtime(self) -> &'a crate::script_runtime::ScriptRuntime {
         &self.state.script_runtime
     }
 
     pub(crate) fn invalidate_reflection_caches(self) {
         self.state.property_slots.borrow_mut().clear();
+        self.state.reflection_lookups.borrow_mut().clear();
         self.state.reflection_epoch.set(self.state.reflection_epoch.get().wrapping_add(1));
     }
 

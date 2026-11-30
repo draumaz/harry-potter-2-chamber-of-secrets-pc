@@ -104,13 +104,49 @@ impl CoreAccess<'_> {
     pub(crate) unsafe fn find_object_text(
         self, class: *mut UClass, name: &[u32],
     ) -> RuntimeResult<*mut UObject> {
+        let text = name.split(|unit| *unit == 0).next().unwrap_or_default();
+        // Reflection-record lookups are cached until the next reflection invalidation;
+        // see `CoreState::reflection_lookups`.
+        let cacheable = !class.is_null() && unsafe { self.is_field_class(class)? };
+        if cacheable {
+            let cached = self.reflection_lookups().borrow()
+                .get(&(class as usize)).and_then(|by_text| by_text.get(text)).copied();
+            if let Some(object) = cached
+                && (object == 0 || self.contains_object(object as *const UObject)) {
+                return Ok(object as *mut UObject);
+            }
+        }
+        let epoch = self.reflection_epoch();
         let mut resolver = DirectNameResolution {
-            access: self, original: name.split(|unit| *unit == 0).next().unwrap_or_default(),
+            access: self, original: text,
             configured: None, offset: 0, outer: ptr::null_mut(),
         };
-        if !crate::package_flow::resolve_name_with(&mut resolver)? { return Ok(ptr::null_mut()); }
-        let name = self.find_name(resolver.text())?;
-        Ok(unsafe { self.lookup_resolved_object(class, resolver.outer, name, false, true) })
+        let object = if !crate::package_flow::resolve_name_with(&mut resolver)? {
+            ptr::null_mut()
+        } else {
+            let name = self.find_name(resolver.text())?;
+            unsafe { self.lookup_resolved_object(class, resolver.outer, name, false, true) }
+        };
+        // Only a result computed under one unchanged epoch may be cached.
+        if cacheable && self.reflection_epoch() == epoch {
+            self.reflection_lookups().borrow_mut().entry(class as usize).or_default()
+                .insert(text.into(), object as usize);
+        }
+        Ok(object)
+    }
+
+    /// Whether `class` is `Core.Field` or derives from it.
+    ///
+    /// # Safety
+    /// `class` is a live class in this owner.
+    unsafe fn is_field_class(self, class: *mut UClass) -> RuntimeResult<bool> {
+        let field = self.native_class("Core.Field")?;
+        let mut current = class;
+        while !current.is_null() {
+            if current == field { return Ok(true); }
+            current = unsafe { (*current).super_field.cast() };
+        }
+        Ok(false)
     }
 
     /// Finds a loaded object by canonical name or path using ANY_PACKAGE lookup.
