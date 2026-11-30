@@ -214,8 +214,115 @@ pub fn process_time() -> i64 {
 /// a (unreachable in practice) negative delta, then truncated to the low 32
 /// bits -- the original's documented 32-bit wraparound.
 pub fn cycles() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(elapsed) = tsc::elapsed_ns() {
+        return if elapsed < 0 { 0 } else { elapsed as u32 };
+    }
     let elapsed = steady_elapsed_ns();
     if elapsed < 0 { 0 } else { elapsed as u32 }
+}
+
+/// `appCycles` from the CPU timestamp counter on x86_64.
+///
+/// Every `appCycles` consumer is a clock/unclock stat pair (subtract at start, add at end),
+/// and the mesh pipeline takes several per surface, so `clock_gettime` alone was ~4% of a
+/// GreatHall_G frame on Linux. The original Windows/Linux engines read the TSC directly.
+/// Used only where the kernel itself keeps time with the TSC (`current_clocksource` is
+/// `tsc`) and the CPU reports an invariant TSC (`constant_tsc` and `nonstop_tsc`); the
+/// result stays in nanoseconds since the shared start. Until 100 ms have elapsed it
+/// returns the `clock_gettime` value and calibrates against it; it then continues from
+/// the calibration end point, so the sequence stays continuous and monotonic.
+#[cfg(target_arch = "x86_64")]
+mod tsc {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+    const CALIBRATION_NS: i64 = 100_000_000;
+    const PENDING: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const DISABLED: u8 = 2;
+
+    static STATE: AtomicU8 = AtomicU8::new(PENDING);
+    static FIRST: OnceLock<(u64, i64)> = OnceLock::new();
+    static BASE_TICKS: AtomicU64 = AtomicU64::new(0);
+    static BASE_NS: AtomicU64 = AtomicU64::new(0);
+    /// Nanoseconds per tick in 32.32 fixed point.
+    static NS_PER_TICK_Q32: AtomicU64 = AtomicU64::new(0);
+
+    fn ticks() -> u64 {
+        // SAFETY: RDTSC is unprivileged and available on every x86_64 CPU.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    fn eligible() -> bool {
+        let source = std::fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource");
+        if source.map(|s| s.trim() != "tsc").unwrap_or(true) { return false; }
+        let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") else { return false; };
+        let Some(flags) = cpuinfo.lines().find(|line| line.starts_with("flags")) else { return false; };
+        let has = |flag: &str| flags.split_whitespace().any(|f| f == flag);
+        has("constant_tsc") && has("nonstop_tsc")
+    }
+
+    /// TSC-derived nanoseconds since the shared start, or `None` while calibrating or
+    /// when the TSC is not used.
+    pub(super) fn elapsed_ns() -> Option<i64> {
+        match STATE.load(Ordering::Acquire) {
+            ACTIVE => {
+                let delta = ticks().wrapping_sub(BASE_TICKS.load(Ordering::Relaxed));
+                let scaled = ((delta as u128 * NS_PER_TICK_Q32.load(Ordering::Relaxed) as u128) >> 32) as i64;
+                Some(BASE_NS.load(Ordering::Relaxed) as i64 + scaled)
+            }
+            DISABLED => None,
+            _ => {
+                calibrate();
+                None
+            }
+        }
+    }
+
+    fn calibrate() {
+        let now_ticks = ticks();
+        let now_ns = super::steady_elapsed_ns();
+        let &(first_ticks, first_ns) = FIRST.get_or_init(|| {
+            if !eligible() { STATE.store(DISABLED, Ordering::Release); }
+            (now_ticks, now_ns)
+        });
+        let span_ns = now_ns - first_ns;
+        let span_ticks = now_ticks.wrapping_sub(first_ticks);
+        if span_ns < CALIBRATION_NS || span_ticks == 0 { return; }
+        let ratio = ((span_ns as u128) << 32) / span_ticks as u128;
+        if ratio == 0 || ratio > u64::MAX as u128 || now_ns < 0 {
+            STATE.store(DISABLED, Ordering::Release);
+            return;
+        }
+        BASE_TICKS.store(now_ticks, Ordering::Relaxed);
+        BASE_NS.store(now_ns as u64, Ordering::Relaxed);
+        NS_PER_TICK_Q32.store(ratio as u64, Ordering::Relaxed);
+        if STATE.compare_exchange(PENDING, ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            // Another thread finished calibration first; its base is equally valid.
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn tsc_cycles_track_the_steady_clock() {
+            // Drive calibration, then compare a 50 ms span against clock_gettime.
+            let start = std::time::Instant::now();
+            while start.elapsed() < std::time::Duration::from_millis(150) {
+                let _ = super::elapsed_ns();
+            }
+            let Some(a) = super::elapsed_ns() else { return; }; // TSC not eligible here.
+            let steady_a = super::super::steady_elapsed_ns();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let b = super::elapsed_ns().unwrap();
+            let steady_b = super::super::steady_elapsed_ns();
+            assert!(b >= a);
+            let error = ((b - a) - (steady_b - steady_a)).abs();
+            assert!(error < 100_000, "TSC span differs from clock_gettime by {error} ns");
+            assert!((a - steady_a).abs() < 1_000_000, "TSC clock drifted {} ns from steady", a - steady_a);
+        }
+    }
 }
 
 /// `appPlatformPreInit`'s `GSecondsPerCycle = (FLOAT)(period::num/period::den)`.
