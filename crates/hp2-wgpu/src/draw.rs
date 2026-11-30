@@ -2237,15 +2237,42 @@ impl<'a> DrawArena<'a> {
             params: wgpu::BindGroup,
             texture: Option<wgpu::BindGroup>,
         }
-        let make = |layout_frame: &wgpu::BindGroupLayout, layout_params: &wgpu::BindGroupLayout, draw: &ArenaDraw<'_>| {
-            let frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("draw.rs arena frame uniforms bind group"),
-                layout: layout_frame,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: draw.frame_uniforms.as_entire_binding() }],
-            });
+        // Frame-uniform and texture bind groups depend only on their layout and the bound
+        // resources, and a flush's draws mostly share them: create each distinct one once per
+        // flush instead of once per draw. Every draw still binds exactly the same resources.
+        type Views<'v> = [Option<(&'v wgpu::TextureView, &'v wgpu::Sampler)>; 3];
+        let mut frame_groups: std::collections::HashMap<(&wgpu::BindGroupLayout, &wgpu::Buffer), wgpu::BindGroup> =
+            std::collections::HashMap::new();
+        let mut texture_groups: std::collections::HashMap<(&wgpu::BindGroupLayout, Views<'_>), wgpu::BindGroup> =
+            std::collections::HashMap::new();
+        let mut binds: Vec<Binds> = Vec::with_capacity(self.draws.len());
+        for draw in &self.draws {
+            let (frame_layout, params_layout, texture): (_, _, Option<(&wgpu::BindGroupLayout, Views<'_>)>) = match &draw.kind {
+                ArenaKind::Line(p) => (&p.frame_uniforms_layout, &p.draw_params_layout, None),
+                ArenaKind::Point(p) => (&p.frame_uniforms_layout, &p.draw_params_layout, None),
+                ArenaKind::Tile(p, view, sampler) => {
+                    (&p.frame_uniforms_layout, &p.draw_params_layout, Some((&p.texture_layout, [Some((*view, *sampler)), None, None])))
+                }
+                ArenaKind::Gouraud(p, view, sampler) => {
+                    (&p.frame_uniforms_layout, &p.draw_params_layout, Some((&p.texture_layout, [Some((*view, *sampler)), None, None])))
+                }
+                ArenaKind::Complex(p, t) => {
+                    (&p.frame_uniforms_layout, &p.draw_params_layout, Some((&p.texture_layout, [Some(t[0]), Some(t[1]), Some(t[2])])))
+                }
+            };
+            let frame = frame_groups
+                .entry((frame_layout, draw.frame_uniforms))
+                .or_insert_with(|| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("draw.rs arena frame uniforms bind group"),
+                        layout: frame_layout,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: draw.frame_uniforms.as_entire_binding() }],
+                    })
+                })
+                .clone();
             let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("draw.rs arena draw params bind group"),
-                layout: layout_params,
+                layout: params_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -2255,56 +2282,35 @@ impl<'a> DrawArena<'a> {
                     }),
                 }],
             });
-            (frame, params)
-        };
-        let single = |layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView, sampler: &wgpu::Sampler| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("draw.rs arena texture bind group"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-                ],
-            })
-        };
-        let binds: Vec<Binds> = self
-            .draws
-            .iter()
-            .map(|draw| match &draw.kind {
-                ArenaKind::Line(p) => {
-                    let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    Binds { frame, params, texture: None }
-                }
-                ArenaKind::Point(p) => {
-                    let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    Binds { frame, params, texture: None }
-                }
-                ArenaKind::Tile(p, view, sampler) => {
-                    let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    Binds { frame, params, texture: Some(single(&p.texture_layout, view, sampler)) }
-                }
-                ArenaKind::Gouraud(p, view, sampler) => {
-                    let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    Binds { frame, params, texture: Some(single(&p.texture_layout, view, sampler)) }
-                }
-                ArenaKind::Complex(p, t) => {
-                    let (frame, params) = make(&p.frame_uniforms_layout, &p.draw_params_layout, draw);
-                    let texture = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("draw.rs arena complex texture bind group"),
-                        layout: &p.texture_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(t[0].0) },
-                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(t[0].1) },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(t[1].0) },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(t[1].1) },
-                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(t[2].0) },
-                            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(t[2].1) },
-                        ],
-                    });
-                    Binds { frame, params, texture: Some(texture) }
-                }
-            })
-            .collect();
+            let texture = texture.map(|(layout, views)| {
+                texture_groups
+                    .entry((layout, views))
+                    .or_insert_with(|| {
+                        let entries: Vec<wgpu::BindGroupEntry<'_>> = views
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot, pair)| pair.map(|pair| (slot as u32, pair)))
+                            .flat_map(|(slot, (view, sampler))| {
+                                [
+                                    wgpu::BindGroupEntry { binding: 2 * slot, resource: wgpu::BindingResource::TextureView(view) },
+                                    wgpu::BindGroupEntry { binding: 2 * slot + 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                                ]
+                            })
+                            .collect();
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some(if views[1].is_some() {
+                                "draw.rs arena complex texture bind group"
+                            } else {
+                                "draw.rs arena texture bind group"
+                            }),
+                            layout,
+                            entries: &entries,
+                        })
+                    })
+                    .clone()
+            });
+            binds.push(Binds { frame, params, texture });
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("draw.rs batched render pass"),
