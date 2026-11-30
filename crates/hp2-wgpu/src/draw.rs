@@ -87,6 +87,75 @@ pub struct DrawParams {
 /// value).
 pub(crate) const MAX_DRAWS: usize = 256;
 
+/// Explicit bind group layouts for the five batched draw pipelines (simple line/point,
+/// tile, gouraud, complex). They match what `layout: None` derives from these shaders
+/// (group 0: `FrameUniforms`; group 1: the `draw_params` array; group 2: 0, 1 or 3
+/// filterable 2D float texture + filtering sampler pairs, as used by `textureSample`),
+/// except that group 1 takes a dynamic offset. The arena can then bind one params group
+/// per flush window size and select each draw's window with an offset, instead of
+/// creating a bind group per draw.
+struct DrawLayouts {
+    frame: wgpu::BindGroupLayout,
+    params: wgpu::BindGroupLayout,
+    texture: Option<wgpu::BindGroupLayout>,
+    pipeline: wgpu::PipelineLayout,
+}
+
+fn draw_layouts(device: &wgpu::Device, texture_pairs: u32, label: &str) -> DrawLayouts {
+    let stages = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+    let uniform = |dynamic: bool| wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: stages,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let frame = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[uniform(false)],
+    });
+    let params = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[uniform(true)],
+    });
+    let texture = (texture_pairs > 0).then(|| {
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..texture_pairs)
+            .flat_map(|pair| {
+                [
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2 * pair,
+                        visibility: stages,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2 * pair + 1,
+                        visibility: stages,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ]
+            })
+            .collect();
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
+    });
+    let groups: Vec<Option<&wgpu::BindGroupLayout>> =
+        [Some(&frame), Some(&params), texture.as_ref()].into_iter().filter(Option::is_some).collect();
+    let pipeline = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &groups,
+        immediate_size: 0,
+    });
+    DrawLayouts { frame, params, texture, pipeline }
+}
+
 /// Groups `SimpleLinePipeline::render`'s "what to draw" arguments
 /// (the actual rendering contract is documented on `render` itself,
 /// not repeated here): `device`/`queue`/`&self` stay direct `render`
@@ -367,9 +436,10 @@ impl SimpleLinePipeline {
                 shader_location: 1,
             },
         ];
+        let layouts = draw_layouts(device, 0, "SimpleLinePipeline layouts");
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("simple.wgsl line pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -395,8 +465,8 @@ impl SimpleLinePipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -517,7 +587,8 @@ impl SimpleLinePipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        // Group 1 has a dynamic offset; this binding already addresses its whole buffer.
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
     }
@@ -602,9 +673,10 @@ impl SimpleTrianglePipeline {
                 shader_location: 1,
             },
         ];
+        let layouts = draw_layouts(device, 0, "SimpleTrianglePipeline layouts");
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("simple.wgsl triangle pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -630,8 +702,8 @@ impl SimpleTrianglePipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -733,7 +805,8 @@ impl SimpleTrianglePipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        // Group 1 has a dynamic offset; this binding already addresses its whole buffer.
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
     }
@@ -1204,9 +1277,10 @@ impl TilePipeline {
                 shader_location: 2,
             },
         ];
+        let layouts = draw_layouts(device, 1, "TilePipeline layouts");
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tile.wgsl pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -1229,9 +1303,9 @@ impl TilePipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
-        let texture_layout = pipeline.get_bind_group_layout(2);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
+        let texture_layout = layouts.texture.expect("texture layout");
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -1355,7 +1429,8 @@ impl TilePipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        // Group 1 has a dynamic offset; this binding already addresses its whole buffer.
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_bind_group(2, &texture_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
@@ -1527,9 +1602,10 @@ impl GouraudPipeline {
                 shader_location: 4,
             },
         ];
+        let layouts = draw_layouts(device, 1, "GouraudPipeline layouts");
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("gouraud.wgsl pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -1552,9 +1628,9 @@ impl GouraudPipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
-        let texture_layout = pipeline.get_bind_group_layout(2);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
+        let texture_layout = layouts.texture.expect("texture layout");
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -1679,7 +1755,8 @@ impl GouraudPipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        // Group 1 has a dynamic offset; this binding already addresses its whole buffer.
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_bind_group(2, &texture_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
@@ -1839,9 +1916,10 @@ impl ComplexPipeline {
                 shader_location: 1,
             },
         ];
+        let layouts = draw_layouts(device, 3, "ComplexPipeline layouts");
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("complex.wgsl pipeline"),
-            layout: None,
+            layout: Some(&layouts.pipeline),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
@@ -1864,9 +1942,9 @@ impl ComplexPipeline {
             multiview_mask: None,
             cache: None,
         });
-        let frame_uniforms_layout = pipeline.get_bind_group_layout(0);
-        let draw_params_layout = pipeline.get_bind_group_layout(1);
-        let texture_layout = pipeline.get_bind_group_layout(2);
+        let frame_uniforms_layout = layouts.frame;
+        let draw_params_layout = layouts.params;
+        let texture_layout = layouts.texture.expect("texture layout");
         Self {
             pipeline,
             frame_uniforms_layout,
@@ -2013,7 +2091,8 @@ impl ComplexPipeline {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &frame_uniforms_bind_group, &[]);
-        pass.set_bind_group(1, &draw_params_bind_group, &[]);
+        // Group 1 has a dynamic offset; this binding already addresses its whole buffer.
+        pass.set_bind_group(1, &draw_params_bind_group, &[0]);
         pass.set_bind_group(2, &texture_bind_group, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.draw(0..vertices.len() as u32, 0..1);
@@ -2245,6 +2324,8 @@ impl<'a> DrawArena<'a> {
             std::collections::HashMap::new();
         let mut texture_groups: std::collections::HashMap<(&wgpu::BindGroupLayout, Views<'_>), wgpu::BindGroup> =
             std::collections::HashMap::new();
+        let mut params_groups: std::collections::HashMap<(&wgpu::BindGroupLayout, u64), wgpu::BindGroup> =
+            std::collections::HashMap::new();
         let mut binds: Vec<Binds> = Vec::with_capacity(self.draws.len());
         for draw in &self.draws {
             let (frame_layout, params_layout, texture): (_, _, Option<(&wgpu::BindGroupLayout, Views<'_>)>) = match &draw.kind {
@@ -2270,18 +2351,25 @@ impl<'a> DrawArena<'a> {
                     })
                 })
                 .clone();
-            let params = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("draw.rs arena draw params bind group"),
-                layout: params_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: params_buffer,
-                        offset: draw.params_offset,
-                        size: std::num::NonZeroU64::new(draw.params_binding),
-                    }),
-                }],
-            });
+            // One params group per layout and window size; each draw selects its window
+            // (`params_offset`, 256-aligned) through the layout's dynamic offset.
+            let params = params_groups
+                .entry((params_layout, draw.params_binding))
+                .or_insert_with(|| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("draw.rs arena draw params bind group"),
+                        layout: params_layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: params_buffer,
+                                offset: 0,
+                                size: std::num::NonZeroU64::new(draw.params_binding),
+                            }),
+                        }],
+                    })
+                })
+                .clone();
             let texture = texture.map(|(layout, views)| {
                 texture_groups
                     .entry((layout, views))
@@ -2337,7 +2425,8 @@ impl<'a> DrawArena<'a> {
             };
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &binds.frame, &[]);
-            pass.set_bind_group(1, &binds.params, &[]);
+            let params_offset = u32::try_from(draw.params_offset).expect("arena params offset fits a dynamic offset");
+            pass.set_bind_group(1, &binds.params, &[params_offset]);
             if let Some(texture) = &binds.texture {
                 pass.set_bind_group(2, texture, &[]);
             }
