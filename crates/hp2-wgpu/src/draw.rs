@@ -2117,7 +2117,6 @@ const ARENA_UNIFORM_ALIGNMENT: u64 = 256;
 
 /// Source of zero bytes for the unused tail of each draw-parameter window (the
 /// largest window is `MAX_DRAWS` * 112 bytes = 28 KiB).
-static ARENA_ZEROS: [u8; 32768] = [0; 32768];
 
 enum ArenaKind<'a> {
     Line(&'a SimpleLinePipeline),
@@ -2298,16 +2297,22 @@ impl<'a> DrawArena<'a> {
             let mut view = queue
                 .write_buffer_with(params_buffer, 0, std::num::NonZeroU64::new(span).expect("non-empty"))
                 .expect("arena params staging buffer");
-            for (offset, range, window) in &self.param_chunks {
+            for (offset, range, _) in &self.param_chunks {
                 let offset = *offset as usize;
-                let used = range.len();
-                view.slice(offset..offset + used).copy_from_slice(&self.param_bytes[range.clone()]);
-                // Unused entries read as zero, exactly like the per-draw zero padding this
-                // replaced: staging memory is not initialized, and leaving garbage there
-                // changed captured frames.
-                let tail = *window as usize - used;
-                assert!(tail <= ARENA_ZEROS.len(), "draw parameter window larger than the zero page");
-                view.slice(offset + used..offset + *window as usize).copy_from_slice(&ARENA_ZEROS[..tail]);
+                view.slice(offset..offset + range.len()).copy_from_slice(&self.param_bytes[range.clone()]);
+            }
+        }
+        // Unused entries must read as zero: staging memory is not initialized, and leaving
+        // garbage there changed captured frames. Zero each window's tail on the GPU instead
+        // of writing up to a whole window of zeros per draw from the CPU into mapped staging
+        // memory (that memset was ~5% of a GreatHall_G frame). Queue writes execute before
+        // this encoder's commands, and the cleared ranges are disjoint from the copied ones.
+        for (offset, range, window) in &self.param_chunks {
+            let used = range.len() as u64;
+            let tail = *window - used;
+            if tail > 0 {
+                debug_assert!((offset + used).is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) && tail.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
+                encoder.clear_buffer(params_buffer, offset + used, Some(tail));
             }
         }
 
