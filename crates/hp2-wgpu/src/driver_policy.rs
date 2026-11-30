@@ -235,6 +235,40 @@ pub trait DriverPolicyAdapter {
         b: i64,
         x: f64,
     ) -> Result<Hp2WgpuDriverValue, Self::Error>;
+
+    /// Fills the triangle body's output vertices. The default performs exactly the
+    /// per-vertex leaves in order (see [`fill_triangle_vertices_by_leaf`]); an adapter may
+    /// override it with an equivalent batched loop, since these two leaves run per vertex.
+    fn fill_triangle_vertices(&self, count: i64, indexed: bool) -> Result<(), Self::Error> {
+        fill_triangle_vertices_by_leaf(self, count, indexed)
+    }
+}
+
+/// The triangle body's vertex loop as individual leaves: `FillVertex(i, ReadIndex(i))` for
+/// each output when indexed, otherwise a fan over `NumPoints` (re-read per iteration).
+pub fn fill_triangle_vertices_by_leaf<A: DriverPolicyAdapter + ?Sized>(
+    adapter: &A,
+    count: i64,
+    indexed: bool,
+) -> Result<(), A::Error> {
+    use Hp2WgpuDriverLeaf::*;
+    if indexed {
+        for i in 0..count {
+            let index = adapter.invoke(ReadIndex, i, 0, 0.0)?.integer;
+            adapter.invoke(FillVertex, i, index, 0.0)?;
+        }
+    } else {
+        let mut out = 0;
+        let mut i = 0;
+        while i < adapter.invoke(NumPoints, 0, 0, 0.0)?.integer - 2 {
+            adapter.invoke(FillVertex, out, 0, 0.0)?;
+            adapter.invoke(FillVertex, out + 1, i + 1, 0.0)?;
+            adapter.invoke(FillVertex, out + 2, i + 2, 0.0)?;
+            out += 3;
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 struct NativeHost(Hp2WgpuDriverServices);
@@ -541,21 +575,7 @@ pub fn run_with<A: DriverPolicyAdapter>(
         Hp2WgpuDriverAction::TrianglesBody => {
             let count = h.i(OutputCount)?;
             let indexed = h.i(Indexed)? != 0;
-            if indexed {
-                for i in 0..count as i64 {
-                    h.a(FillVertex, i, h.a(ReadIndex, i, 0)?)?;
-                }
-            } else {
-                let mut out = 0;
-                let mut i = 0;
-                while i < h.i(NumPoints)? - 2 {
-                    h.a(FillVertex, out, 0)?;
-                    h.a(FillVertex, out + 1, i + 1)?;
-                    h.a(FillVertex, out + 2, i + 2)?;
-                    out += 3;
-                    i += 1;
-                }
-            }
+            h.0.fill_triangle_vertices(count, indexed)?;
             h.i(Upload)?;
             let has = h.i(Texture)?;
             h.a(HasTexture, has, 0)?;

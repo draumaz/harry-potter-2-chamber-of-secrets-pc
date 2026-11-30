@@ -2561,6 +2561,35 @@ pub(crate) unsafe fn pop_hit(
 impl hp2_wgpu::driver_policy::DriverPolicyAdapter for CorePolicy<'_> {
     type Error = RuntimeError;
 
+    /// The triangle body's per-vertex `ReadIndex`/`FillVertex` (or fan) leaves in one loop
+    /// under one borrow: the same reads, writes, order and errors as the leaf calls.
+    fn fill_triangle_vertices(&self, count: i64, indexed: bool) -> RuntimeResult<()> {
+        if !matches!(self.action, hp2_wgpu::driver_policy::Hp2WgpuDriverAction::TrianglesBody) {
+            return hp2_wgpu::driver_policy::fill_triangle_vertices_by_leaf(self, count, indexed);
+        }
+        let mut c = self.call.borrow_mut();
+        if indexed {
+            for i in 0..count.max(0) as usize {
+                if c.indices.is_null() || i >= usize::try_from(c.num_indices.max(0)).unwrap_or(0) {
+                    return Err(RuntimeError::new("Canonical triangle index span is invalid"));
+                }
+                let index = unsafe { c.indices.add(i).read_unaligned() };
+                fill_triangle_vertex(&mut c, i, usize::from(index))?;
+            }
+        } else {
+            let mut out = 0;
+            let mut i = 0_i64;
+            while i < i64::from(c.num_points) - 2 {
+                fill_triangle_vertex(&mut c, out, 0)?;
+                fill_triangle_vertex(&mut c, out + 1, (i + 1) as usize)?;
+                fill_triangle_vertex(&mut c, out + 2, (i + 2) as usize)?;
+                out += 3;
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn invoke(
         &self,
         leaf: hp2_wgpu::driver_policy::Hp2WgpuDriverLeaf,
@@ -3246,13 +3275,7 @@ impl CorePolicy<'_> {
     fn fill_vertex(&self,out:usize,index:usize)->RuntimeResult<()>{
         let mut c=self.call.borrow_mut();
         match self.action{
-            hp2_wgpu::driver_policy::Hp2WgpuDriverAction::TrianglesBody=>{
-                if out>=c.vertices.len()||c.points.is_null(){return Err(RuntimeError::new("Canonical triangle output vertex is out of bounds"));}
-                let p=unsafe{c.points.add(index).read_unaligned()};
-                if p.is_null(){return Err(RuntimeError::new("Canonical triangle input vertex is null"));}
-                let p=unsafe{p.read_unaligned()};
-                c.vertices[out]=hp2_wgpu::draw::GouraudVertexInput{coords:[p.base.base.base.point.x,p.base.base.base.point.y,p.base.base.base.point.z],tex_coords:[p.u,p.v],light_color:[p.base.light.x,p.base.light.y,p.base.light.z,p.base.light.w],fog_color:[p.base.fog.x,p.base.fog.y,p.base.fog.z,p.base.fog.w]};
-            }
+            hp2_wgpu::driver_policy::Hp2WgpuDriverAction::TrianglesBody=>fill_triangle_vertex(&mut c,out,index)?,
             hp2_wgpu::driver_policy::Hp2WgpuDriverAction::ComplexBody=>{
                 if out>=c.complex_vertices.len()||c.current_poly.is_null(){return Err(RuntimeError::new("Canonical complex vertex index is invalid"));}
                 let points=unsafe{ptr::addr_of!((*c.current_poly).pts).cast::<*mut c_void>()};
@@ -4583,3 +4606,23 @@ mod p8_upload_tests;
 
 #[cfg(all(test, feature = "renderer-wgpu"))]
 mod content_texture_tests;
+
+/// `FillVertex` for the triangle body: output `out` from canonical point `index`.
+#[cfg(feature = "renderer-wgpu")]
+fn fill_triangle_vertex(c: &mut CallState, out: usize, index: usize) -> RuntimeResult<()> {
+    if out >= c.vertices.len() || c.points.is_null() {
+        return Err(RuntimeError::new("Canonical triangle output vertex is out of bounds"));
+    }
+    let p = unsafe { c.points.add(index).read_unaligned() };
+    if p.is_null() {
+        return Err(RuntimeError::new("Canonical triangle input vertex is null"));
+    }
+    let p = unsafe { p.read_unaligned() };
+    c.vertices[out] = hp2_wgpu::draw::GouraudVertexInput {
+        coords: [p.base.base.base.point.x, p.base.base.base.point.y, p.base.base.base.point.z],
+        tex_coords: [p.u, p.v],
+        light_color: [p.base.light.x, p.base.light.y, p.base.light.z, p.base.light.w],
+        fog_color: [p.base.fog.x, p.base.fog.y, p.base.fog.z, p.base.fog.w],
+    };
+    Ok(())
+}
