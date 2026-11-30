@@ -108,6 +108,11 @@ impl CoreAccess<'_> {
         // Reflection-record lookups are cached until the next reflection invalidation;
         // see `CoreState::reflection_lookups`.
         let cacheable = !class.is_null() && unsafe { self.is_field_class(class)? };
+        // Unfiltered qualified paths (script object literals): reuse a verified earlier hit.
+        let path_cacheable = class.is_null() && text.contains(&u32::from(b'.'));
+        if path_cacheable && let Some(object) = self.verified_path_hit(text) {
+            return Ok(object);
+        }
         if cacheable {
             let cached = self.reflection_lookups().borrow()
                 .get(&(class as usize)).and_then(|by_text| by_text.get(text)).copied();
@@ -132,7 +137,30 @@ impl CoreAccess<'_> {
             self.reflection_lookups().borrow_mut().entry(class as usize).or_default()
                 .insert(text.into(), object as usize);
         }
+        if path_cacheable && !object.is_null() {
+            let mut chain = Vec::new();
+            let mut current = object;
+            while !current.is_null() {
+                let (name, outer) = unsafe { (i32::from_ne_bytes((*current).name), (*current).outer.cast::<UObject>()) };
+                chain.push((current as usize, name, outer as usize));
+                current = outer;
+            }
+            self.path_lookups().borrow_mut().insert(text.into(), chain.into_boxed_slice());
+        }
         Ok(object)
+    }
+
+    /// A cached path hit whose whole outer chain is unchanged, else `None`.
+    fn verified_path_hit(self, text: &[u32]) -> Option<*mut UObject> {
+        let lookups = self.path_lookups().borrow();
+        let chain = lookups.get(text)?;
+        for &(object, name, outer) in chain.iter() {
+            let object = object as *mut UObject;
+            if !self.contains_object(object) { return None; }
+            let (current_name, current_outer) = unsafe { (i32::from_ne_bytes((*object).name), (*object).outer as usize) };
+            if current_name != name || current_outer != outer { return None; }
+        }
+        chain.first().map(|&(object, _, _)| object as *mut UObject)
     }
 
     /// Whether `class` is `Core.Field` or derives from it.

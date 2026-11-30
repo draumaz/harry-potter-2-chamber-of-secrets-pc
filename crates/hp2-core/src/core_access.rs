@@ -276,6 +276,11 @@ struct CoreState {
     /// Field chains change only while metadata is serialized/linked, native properties are
     /// spliced in, or fields are destroyed; each of those invalidates reflection caches.
     field_lookups: RefCell<crate::fast_hash::FastMap<(usize, i32, usize), usize>>,
+    /// Unfiltered `find_object_text` hits for qualified paths, with the (object, name, outer)
+    /// chain that made the path resolve. A hit is used only while every link still holds:
+    /// each object is published with the same name and outer, so it is still the unique
+    /// object at that path. Misses are never cached.
+    path_lookups: RefCell<crate::fast_hash::FastMap<Box<[u32]>, Box<[(usize, i32, usize)]>>>,
     /// Nonzero `intern_str` results for `Find`/`Add` (pure lookups when the name exists),
     /// by exact text. Cleared when a name is removed and at exit.
     name_text_cache: RefCell<crate::fast_hash::FastMap<Box<str>, i32>>,
@@ -528,6 +533,7 @@ impl CoreOwner {
                 reflection_lookups: RefCell::new(Default::default()),
                 field_lookups: RefCell::new(Default::default()),
                 name_text_cache: RefCell::new(Default::default()),
+                path_lookups: RefCell::new(Default::default()),
                 reflection_epoch: Cell::new(0),
                 script_runtime: Default::default(),
                 value_names: Cell::new([None; 4]),
@@ -1461,6 +1467,10 @@ impl<'a> CoreAccess<'a> {
     /// other reflection caches.
     pub(crate) fn field_lookups(self) -> &'a RefCell<crate::fast_hash::FastMap<(usize, i32, usize), usize>> {
         &self.state.field_lookups
+    }
+
+    pub(crate) fn path_lookups(self) -> &'a RefCell<crate::fast_hash::FastMap<Box<[u32]>, Box<[(usize, i32, usize)]>>> {
+        &self.state.path_lookups
     }
 
     pub(crate) fn reflection_lookups(self) -> &'a RefCell<crate::fast_hash::FastMap<usize, crate::fast_hash::FastMap<Box<[u32]>, usize>>> {
