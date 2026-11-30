@@ -1788,6 +1788,7 @@ unsafe fn create_export_body(
         let super_class = unsafe { resolve_index(access, linker, export.super_index)? };
         if super_class.is_null() { return Err(RuntimeError::new("Class export has a null superclass")); }
         unsafe { (*object.cast::<hp2_abi::engine::generated::UField>()).super_field = super_class.cast(); }
+        access.invalidate_reflection_caches();
         unsafe { access.inherit_class_metadata(object.cast(), super_class.cast())?; }
     }
     Ok(object)

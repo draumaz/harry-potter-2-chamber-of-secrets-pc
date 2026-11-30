@@ -272,6 +272,13 @@ struct CoreState {
     /// all of which clear this through `invalidate_reflection_caches`. A miss otherwise costs
     /// a scan of every object (ANY_PACKAGE), and per-frame hooks look up absent classes.
     reflection_lookups: RefCell<crate::fast_hash::FastMap<usize, crate::fast_hash::FastMap<Box<[u32]>, usize>>>,
+    /// `find_field` results by (structure, name, field class), absent fields included.
+    /// Field chains change only while metadata is serialized/linked, native properties are
+    /// spliced in, or fields are destroyed; each of those invalidates reflection caches.
+    field_lookups: RefCell<crate::fast_hash::FastMap<(usize, i32, usize), usize>>,
+    /// Nonzero `intern_str` results for `Find`/`Add` (pure lookups when the name exists),
+    /// by exact text. Cleared when a name is removed and at exit.
+    name_text_cache: RefCell<crate::fast_hash::FastMap<Box<str>, i32>>,
     /// Invalidates consumer caches when reflected layouts are relinked or released.
     reflection_epoch: Cell<u64>,
     script_runtime: crate::script_runtime::ScriptRuntime,
@@ -519,6 +526,8 @@ impl CoreOwner {
                 native_class_cache: RefCell::new(Default::default()),
                 property_slots: RefCell::new(Default::default()),
                 reflection_lookups: RefCell::new(Default::default()),
+                field_lookups: RefCell::new(Default::default()),
+                name_text_cache: RefCell::new(Default::default()),
                 reflection_epoch: Cell::new(0),
                 script_runtime: Default::default(),
                 value_names: Cell::new([None; 4]),
@@ -586,6 +595,7 @@ impl CoreOwner {
         self.state.exit_purge.set(true);
         // Cached class pointers must not outlive the objects being destroyed below.
         self.state.native_class_cache.borrow_mut().clear();
+        self.state.name_text_cache.borrow_mut().clear();
         self.state.property_slots.borrow_mut().clear();
         let access = self.access();
         // Publication is closed, so this bounds all top-level and reentrant retirements.
@@ -1310,6 +1320,7 @@ impl<'a> CoreAccess<'a> {
             }
             crate::native_property_offsets::add_cpp_property(structure, property.cast());
         }
+        self.invalidate_reflection_caches();
         // Keep constructor-authored layout separate from serialized property slots.
         // NAME_None requests receive a generated constructor name: register that
         // actual identity and preserve the first registration, as native code does.
@@ -1401,6 +1412,18 @@ impl<'a> CoreAccess<'a> {
     /// UTF-8 boundary for startup declarations and command-line names.
     /// The established name limit also bounds temporary conversion storage.
     pub fn intern_str(self, text: &str, mode: FindName) -> RuntimeResult<i32> {
+        let cacheable = matches!(mode, FindName::Find | FindName::Add);
+        if cacheable && let Some(&index) = self.state.name_text_cache.borrow().get(text) {
+            return Ok(index);
+        }
+        let index = self.intern_str_uncached(text, mode)?;
+        if cacheable && index != 0 {
+            self.state.name_text_cache.borrow_mut().insert(text.into(), index);
+        }
+        Ok(index)
+    }
+
+    fn intern_str_uncached(self, text: &str, mode: FindName) -> RuntimeResult<i32> {
         let mut units = [0; crate::name::NAME_SIZE];
         let mut count = 0;
         for character in text.chars().take_while(|&character| character != '\0') {
@@ -1436,6 +1459,10 @@ impl<'a> CoreAccess<'a> {
 
     /// `find_object_text` cache for `Core.Field`-derived class filters; cleared with the
     /// other reflection caches.
+    pub(crate) fn field_lookups(self) -> &'a RefCell<crate::fast_hash::FastMap<(usize, i32, usize), usize>> {
+        &self.state.field_lookups
+    }
+
     pub(crate) fn reflection_lookups(self) -> &'a RefCell<crate::fast_hash::FastMap<usize, crate::fast_hash::FastMap<Box<[u32]>, usize>>> {
         &self.state.reflection_lookups
     }
@@ -1447,6 +1474,7 @@ impl<'a> CoreAccess<'a> {
     pub(crate) fn invalidate_reflection_caches(self) {
         self.state.property_slots.borrow_mut().clear();
         self.state.reflection_lookups.borrow_mut().clear();
+        self.state.field_lookups.borrow_mut().clear();
         self.state.reflection_epoch.set(self.state.reflection_epoch.get().wrapping_add(1));
     }
 
@@ -1980,6 +2008,8 @@ impl<'a> CoreAccess<'a> {
     }
 
     pub(crate) fn remove_name(self, index: i32) -> RuntimeResult<()> {
+        // A removed index may be reused for different text.
+        self.state.name_text_cache.borrow_mut().clear();
         unsafe { (&mut *self.state.names.get()).remove(index) }
     }
 

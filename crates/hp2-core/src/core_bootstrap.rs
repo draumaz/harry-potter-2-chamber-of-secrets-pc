@@ -228,6 +228,7 @@ pub(crate) unsafe fn static_constructor(
             }
             crate::native_property_offsets::add_cpp_property(class.cast(), property.cast());
         }
+        access.invalidate_reflection_caches();
         match declaration.kind {
             StartupPropertyKind::Object { class: target } => {
                 let target = access.native_class(target)?;
@@ -405,6 +406,7 @@ unsafe fn create_startup_struct(
             (*property).element_size = width;
             crate::native_property_offsets::add_cpp_property(structure, property.cast());
         }
+        access.invalidate_reflection_caches();
     }
     unsafe { access.link_struct(structure, None, true)?; }
     Ok(structure)

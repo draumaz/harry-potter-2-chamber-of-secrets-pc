@@ -168,6 +168,24 @@ impl CoreAccess<'_> {
     /// The structure, field chain and optional field class remain live.
     pub unsafe fn find_field(
         self,
+        structure: *mut UStruct,
+        name: i32,
+        field_class: *mut UClass,
+    ) -> *mut UField {
+        // Cached until the next reflection invalidation; see `CoreState::field_lookups`.
+        let key = (structure as usize, name, field_class as usize);
+        if let Some(&field) = self.field_lookups().borrow().get(&key) {
+            return field as *mut UField;
+        }
+        let epoch = self.reflection_epoch();
+        let field = unsafe { Self::find_field_uncached(structure, name, field_class) };
+        if self.reflection_epoch() == epoch {
+            self.field_lookups().borrow_mut().insert(key, field as usize);
+        }
+        field
+    }
+
+    unsafe fn find_field_uncached(
         mut structure: *mut UStruct,
         name: i32,
         field_class: *mut UClass,
