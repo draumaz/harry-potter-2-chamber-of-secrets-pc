@@ -1,0 +1,6 @@
+# Linux x86_64 builds target x86-64-v3 (AVX2/FMA; any x86-64 CPU from ~2015 on).
+# The engine's exact-rounding fused multiply-adds (f32::mul_add) otherwise become
+# out-of-line calls into a runtime-dispatched fmaf. Measured ~10% faster frames
+# on GreatHall_G (Ryzen 7 4800H). Remove this file to build for baseline x86-64.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Ctarget-cpu=x86-64-v3"]
