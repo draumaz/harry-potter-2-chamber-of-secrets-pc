@@ -43,6 +43,16 @@ corrosion_import_crate(MANIFEST_PATH "${PROJECT_SOURCE_DIR}/Cargo.toml"
     # Link the pinned archive and compression targets directly.
     corrosion_link_libraries(hp2_import
         archive_static zlibstatic hp2_bzip2 liblzma)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # GNU ld resolves static archives left to right, and the -l flags above land
+        # before the hp2_import rlib that references libarchive. Repeat the archives
+        # as trailing link args (rustc emits these last) so they resolve on Linux.
+        corrosion_add_target_local_rustflags(hp2_import
+            "-Clink-arg=$<TARGET_FILE:archive_static>"
+            "-Clink-arg=$<TARGET_FILE:zlibstatic>"
+            "-Clink-arg=$<TARGET_FILE:hp2_bzip2>"
+            "-Clink-arg=$<TARGET_FILE:liblzma>")
+    endif()
     if(APPLE)
         # Rust window/audio crates link system frameworks, not bundled SDKs.
         corrosion_add_target_local_rustflags(hp2_game_rust
